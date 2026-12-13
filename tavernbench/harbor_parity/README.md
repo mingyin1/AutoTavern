@@ -29,35 +29,45 @@ agent would measure the agent setting, not the harness.
 Both sides leave out the scorer's per-call checks (token budget, cut-off calls); they describe one model call and
 have no meaning for an agent run.
 
+## Results
+
+Parity ran on the adapter's 30-task `parity` subset of the evaluation set, with Claude Code 2.1.330 and
+`deepseek-v4.1-flash` through the Harbor team's parity API, three runs per side. Accuracy (%), mean ± SEM:
+original 67.78 ± 2.94 (runs 66.67, 63.33, 73.33), Harbor 72.22 ± 4.84 (runs 63.33, 80.00, 73.33). The run
+ranges overlap. Details are in the adapter README's parity section; results and logs are on the
+[`parity-results`](https://github.com/mingyin1/adapters/tree/parity-results/runs/parity) branch.
+
 ## Reproduce
 
-The parity runs are made by a GitHub Actions workflow on the `parity-ci` branch of
+The parity runs were made by a GitHub Actions workflow on the `parity-ci` branch of
 [mingyin1/adapters](https://github.com/mingyin1/adapters/tree/parity-ci) (see `parity/README.md` there). Before
 any run it checks, with Harbor's own code, that this runner sends the same scripts and environment as Harbor's
 `claude-code` agent and that both sides give the agent the same instruction for every task. It then runs both
 sides on GitHub-hosted runners, applies Harbor's error policy to this side, scores it with `tavernbench.score`,
 and publishes the results and a summary to the `parity-results` branch.
 
-By hand: generate the Harbor tasks (in a checkout of the adapters repository),
+By hand: generate the Harbor tasks in a checkout of the adapters repository. This side needs the `eval` tasks
+(it reads their instructions); the Harbor side runs the `parity` subset.
 
 ```bash
-cd src/tavernbench && uv run tavernbench --output-dir ../../datasets/tavernbench && cd ../..
+cd src/tavernbench
+uv run tavernbench --output-dir ../../datasets/tavernbench                                  # eval, for this side
+uv run tavernbench --split parity --output-dir ../../datasets/tavernbench-parity            # the 30 parity tasks
+cd ../..
 ```
 
-then build the agent image and run one pass over the 368-task evaluation set (in this repository, from
-`tavernbench/`):
+Build the agent image and run one pass over the 30 parity tasks (in this repository, from `tavernbench/`):
 
 ```bash
-export CLAUDE_CODE_VERSION=<pinned version>      # the version Harbor installs with --ak version=...
-docker build -f harbor_parity/Dockerfile.agent \
-  --build-arg CLAUDE_CODE_VERSION=$CLAUDE_CODE_VERSION \
-  -t tavernbench-agent:$CLAUDE_CODE_VERSION harbor_parity
+docker build -f harbor_parity/Dockerfile.agent --build-arg CLAUDE_CODE_VERSION=2.1.330 \
+  -t tavernbench-agent:2.1.330 harbor_parity
 
-export ANTHROPIC_API_KEY=...                     # and ANTHROPIC_BASE_URL for a custom endpoint
+export ANTHROPIC_API_KEY=<parity API key> ANTHROPIC_BASE_URL=https://app.ppapi.ai
 python -m tavernbench.run_agent --set data/eval \
   --harbor-tasks /path/to/adapters/datasets/tavernbench \
-  --image tavernbench-agent:$CLAUDE_CODE_VERSION --model <model id> \
-  --out answers/original_run1/answers.jsonl --jobs 4 --keep-logs
+  --image tavernbench-agent:2.1.330 --model deepseek-v4.1-flash --jobs 4 --keep-logs \
+  --ids "$(ls /path/to/adapters/datasets/tavernbench-parity | tr a-z A-Z | paste -sd,)" \
+  --out answers/original_run1/answers.jsonl
 ```
 
 Apply Harbor's error policy (`parity/error_policy.py` on the adapters fork's `parity-ci` branch, run with Harbor's
@@ -72,9 +82,9 @@ python -X utf8 -m tavernbench.score --set data/eval --answers answers/original_r
 
 Repeat with `original_run2` and `original_run3`. The printed `accuracy` is the score of the run.
 
-The Harbor side, from the adapters repository:
+The Harbor side, from the adapters repository, with the same two variables set:
 
 ```bash
-harbor run -p datasets/tavernbench -a claude-code -m "anthropic/<model id>" \
-  --ak version=$CLAUDE_CODE_VERSION --ak disable_web_search=true
+harbor run -p datasets/tavernbench-parity -a claude-code -m anthropic/deepseek-v4.1-flash \
+  --ak version=2.1.330 --ak disable_web_search=true -n 4
 ```

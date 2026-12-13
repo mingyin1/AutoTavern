@@ -1,5 +1,7 @@
 <a name="top"></a>
 
+> **Fork note.** The `harbor-parity` branch of this fork adds an agent runner used for the parity experiments of the [Harbor adapter for TavernBench](https://github.com/harbor-index/adapters/pull/34). See [`tavernbench/harbor_parity/README.md`](tavernbench/harbor_parity/README.md) for the results and how to reproduce them.
+
 <p align="center">
   <img src="docs/assets/autotavern-banner.png" alt="AutoTavern: fantasy tavern, tactical battlefield and AI decision trees" width="100%">
 </p>
