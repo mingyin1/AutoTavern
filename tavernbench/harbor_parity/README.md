@@ -32,16 +32,17 @@ have no meaning for an agent run.
 
 ## Results
 
-> The results below were made before the network limit existed: the agents' containers had open
-> internet access, and some agents used it (one copied its task's label from this repository).
-> They are being redone with the agent limited to the model API on both sides; this section will
-> be updated with the new runs.
-
 Parity ran on the adapter's 30-task `parity` subset of the evaluation set, with Claude Code 2.1.330 and
-`deepseek-v4.1-flash` through the Harbor team's parity API, three runs per side. Accuracy (%), mean ± SEM:
-original 67.78 ± 2.94 (runs 66.67, 63.33, 73.33), Harbor 72.22 ± 4.84 (runs 63.33, 80.00, 73.33). The run
-ranges overlap. Details are in the adapter README's parity section; results and logs are on the
-[`parity-results`](https://github.com/mingyin1/adapters/tree/parity-results/runs/parity) branch.
+`deepseek-v4.1-flash` through the Harbor team's parity API, three runs per side, the agent limited to the model API
+on both sides. Accuracy (%), mean ± SEM: original 68.89 ± 4.84 (runs 60.00, 76.67, 70.00), Harbor 64.44 ± 1.11
+(runs 66.67, 63.33, 63.33). The run ranges overlap. Details are in the adapter README's parity section; results and
+logs are on the [`parity-results`](https://github.com/mingyin1/adapters/tree/parity-results/runs/parity-isolated)
+branch.
+
+The first runs on this branch were made before the network limit existed. The agents' containers had open
+internet access, some agents used it, and one copied its task's label from this repository. Those runs (original
+67.78 ± 2.94, Harbor 72.22 ± 4.84) are withdrawn and kept on the results branch under `runs/parity` only for the
+record.
 
 ## Reproduce
 
