@@ -22,7 +22,15 @@ Harbor's `claude-code` agent does (Harbor 0.27.0, harbor/agents/installed/claude
   CLI flags. --cli-flags takes the flags Harbor builds; the default is what Harbor
   builds for `disable_web_search=true`;
 * the reply is the content of /app/answer.json when the agent stops. As in Harbor, an
-  agent that times out or exits with an error is still graded on that file.
+  agent that times out or exits with an error is still graded on that file;
+* with --egress-image, the agent may reach only its model's API, as in the Harbor tasks'
+  agent phase (`[agent] network_mode = "allowlist"`). The image is built from Harbor's
+  own egress-control sidecar (harbor/environments/docker/
+  harbor-docker-egress-control-sidecar). The task container joins the sidecar's network
+  namespace, as in Harbor's Docker environment, and the sidecar allows the hosts given
+  with --allow-host: by default the host Harbor adds for Claude Code, that of
+  ANTHROPIC_BASE_URL, else api.anthropic.com. --check-network starts one container this
+  way and checks that only those hosts answer.
 
 The output rows have the fields `tavernbench.score` reads (`id`, `response`), so the
 unchanged scorer grades them:
@@ -50,12 +58,14 @@ import argparse
 import concurrent.futures as cf
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # The flags Harbor's claude-code agent builds for `disable_web_search=true`.
 DEFAULT_CLI_FLAGS = "--disallowedTools WebSearch,WebFetch --permission-mode=bypassPermissions"
@@ -82,6 +92,55 @@ MODEL_ALIAS_VARS = (
     "ANTHROPIC_DEFAULT_FABLE_MODEL",
     "CLAUDE_CODE_SUBAGENT_MODEL",
 )
+
+
+# Harbor's Docker egress control (Harbor 0.27.0, harbor/environments/docker/): the
+# sidecar's entrypoint, the file it creates once its rules are in place, and the
+# capabilities docker-compose-egress-control.yaml gives it.
+EGRESS_ENTRYPOINT = "/opt/egress-sidecar/entrypoint.sh"
+EGRESS_READY_FILE = "/tmp/harbor-docker-egress-control-sidecar.ready"
+EGRESS_CAPABILITIES = ("NET_ADMIN", "NET_RAW")
+# Where Claude Code sends requests without ANTHROPIC_BASE_URL; Harbor allows this host then.
+DEFAULT_MODEL_HOST = "api.anthropic.com"
+
+# Hosts --check-network tries besides the allowed ones; none of them may answer.
+PROBE_HOSTS = (
+    "api.anthropic.com",
+    "github.com",
+    "raw.githubusercontent.com",
+    "codeload.github.com",
+    "huggingface.co",
+    "pypi.org",
+    "www.google.com",
+    "1.1.1.1",
+)
+NETWORK_PROBE = r'''
+import json, os, sys, urllib.error, urllib.request
+result = {"tests_dir_present": os.path.exists("/tests"), "reached": {}, "blocked": {}}
+for host in json.loads(sys.argv[1]):
+    for scheme in ("https", "http"):
+        url = f"{scheme}://{host}/"
+        try:
+            with urllib.request.urlopen(url, timeout=15) as response:
+                result["reached"][url] = response.status
+        except urllib.error.HTTPError as error:  # the server answered
+            result["reached"][url] = error.code
+        except Exception as error:
+            result["blocked"][url] = f"{type(error).__name__}: {str(error)[:120]}"
+print("NETWORK " + json.dumps(result, sort_keys=True), flush=True)
+'''
+
+
+def allowed_hosts() -> list[str]:
+    """The host Harbor allows Claude Code to reach during the agent phase: that of
+    ANTHROPIC_BASE_URL, else api.anthropic.com."""
+    base_url = os.environ.get("ANTHROPIC_BASE_URL", "")
+    if not base_url:
+        return [DEFAULT_MODEL_HOST]
+    url = urlsplit(base_url)
+    if url.scheme not in ("http", "https") or not url.hostname:
+        raise ValueError(f"cannot tell the model API host from ANTHROPIC_BASE_URL={base_url!r}")
+    return [url.hostname.lower().rstrip(".")]
 
 
 def launch_command(cli_flags: str, instruction_var: str) -> str:
@@ -178,12 +237,68 @@ def docker_exec(
     )
 
 
+def remove(args: argparse.Namespace, started: list[list[str]]) -> None:
+    """Run the removal commands start_container returned, newest first."""
+    while started:
+        subprocess.run(started.pop(), capture_output=True, check=False)
+
+
+def start_container(args: argparse.Namespace, name: str, app: Path, logs: Path) -> list[list[str]]:
+    """Start the task container, behind Harbor's egress-control sidecar when
+    --egress-image is set. Returns the commands that remove what was started."""
+    docker = args.docker
+    started: list[list[str]] = []
+    network: list[str] = []
+    try:
+        if args.egress_image:
+            # As Harbor's Docker environment does: the sidecar holds the network namespace
+            # (on a network of its own, like a compose project) and the task container
+            # joins it, so all of its traffic passes the sidecar's rules.
+            net, sidecar = f"{name}-net", f"{name}-egress"
+            subprocess.run([docker, "network", "create", net], capture_output=True, text=True, check=True)
+            started.append([docker, "network", "rm", net])
+            cmd = [docker, "run", "--detach", "--rm", "--init", "--name", sidecar, "--network", net]
+            for capability in EGRESS_CAPABILITIES:
+                cmd += ["--cap-add", capability]
+            cmd += ["--env", "EGRESS_CONTROL_INITIAL_NETWORK_MODE=allowlist"]
+            cmd += ["--env", f"EGRESS_CONTROL_INITIAL_ALLOWED_HOSTS={' '.join(args.allow_host)}"]
+            cmd += ["--entrypoint", EGRESS_ENTRYPOINT, args.egress_image]
+            subprocess.run(cmd, capture_output=True, text=True, check=True)
+            started.append([docker, "rm", "--force", sidecar])
+            deadline = time.time() + 60
+            while subprocess.run(
+                [docker, "exec", sidecar, "test", "-f", EGRESS_READY_FILE], capture_output=True
+            ).returncode != 0:
+                if time.time() > deadline:
+                    logs_out = subprocess.run([docker, "logs", sidecar], capture_output=True, text=True)
+                    raise RuntimeError(
+                        f"egress sidecar not ready after 60 s: {(logs_out.stdout + logs_out.stderr)[-200:]}"
+                    )
+                time.sleep(0.5)
+            network = ["--network", f"container:{sidecar}"]
+
+        cmd = [docker, "run", "--detach", "--rm", "--name", name, "--workdir", "/app", *network]
+        cmd += ["--cpus", str(args.cpus), "--memory", f"{args.memory_mb}m"]
+        cmd += ["--volume", f"{app}:/app", "--volume", f"{logs}:/logs/agent"]
+        cmd += [args.image, "sleep", "infinity"]
+        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        started.append([docker, "rm", "--force", name])
+    except BaseException:
+        remove(args, started)
+        raise
+    return started
+
+
+def network_label(args: argparse.Namespace) -> str:
+    return f"allowlist: {' '.join(args.allow_host)}" if args.egress_image else "unrestricted"
+
+
 def ask(item: dict, args: argparse.Namespace) -> dict:
     t0 = time.time()
     row = {"id": item["id"], "model": args.model, "mode": "agent", "response": None}
     work = Path(tempfile.mkdtemp(prefix=f"tavernbench-{item['id'].lower()}-", dir=args.work_dir))
     name = f"tavernbench-{item['id'].lower()}-{uuid.uuid4().hex[:8]}"
-    started = False
+    started: list[list[str]] = []
     try:
         instruction = read_instruction(args.harbor_tasks, item["id"])
         app, logs = work / "app", work / "logs"
@@ -193,12 +308,7 @@ def ask(item: dict, args: argparse.Namespace) -> dict:
         env = container_env(args.model)
         setup_script, launch_script = exec_commands(args.cli_flags, instruction_var)
 
-        start = [args.docker, "run", "--detach", "--rm", "--name", name, "--workdir", "/app"]
-        start += ["--cpus", str(args.cpus), "--memory", f"{args.memory_mb}m"]
-        start += ["--volume", f"{app}:/app", "--volume", f"{logs}:/logs/agent"]
-        start += [args.image, "sleep", "infinity"]
-        subprocess.run(start, capture_output=True, text=True, check=True)
-        started = True
+        started = start_container(args, name, app, logs)
 
         setup = docker_exec(args, name, setup_script, env, timeout=args.timeout)
         if setup.returncode != 0:
@@ -212,8 +322,7 @@ def ask(item: dict, args: argparse.Namespace) -> dict:
             exit_code = proc.returncode
         except subprocess.TimeoutExpired:
             timed_out, exit_code = True, None
-        subprocess.run([args.docker, "rm", "--force", name], capture_output=True, check=False)
-        started = False
+        remove(args, started)
 
         answer = app / "answer.json"
         if answer.is_file():
@@ -222,6 +331,7 @@ def ask(item: dict, args: argparse.Namespace) -> dict:
         usage = result.get("usage") or {}
         row.update(
             {
+                "agent_network": network_label(args),
                 "agent_exit_code": exit_code,
                 "agent_timed_out": timed_out,
                 "agent_result_subtype": result.get("subtype"),
@@ -246,32 +356,87 @@ def ask(item: dict, args: argparse.Namespace) -> dict:
             message = f"{type(exc).__name__}: {exc}"
         row["runner_error"] = message[:300]
     finally:
-        if started:
-            subprocess.run([args.docker, "rm", "--force", name], capture_output=True, check=False)
+        remove(args, started)
         shutil.rmtree(work, ignore_errors=True)
     row["latency_s"] = round(time.time() - t0, 2)
     row["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     return row
 
 
+def check_network(args: argparse.Namespace) -> int:
+    """Start one container as the agent runs get it and try each host from inside it.
+    Passes when exactly the allowed hosts answer and /tests does not exist."""
+    work = Path(tempfile.mkdtemp(prefix="tavernbench-network-check-", dir=args.work_dir))
+    name = f"tavernbench-network-check-{uuid.uuid4().hex[:8]}"
+    hosts = list(dict.fromkeys([*args.allow_host, *PROBE_HOSTS]))
+    started: list[list[str]] = []
+    try:
+        (work / "app").mkdir()
+        (work / "logs").mkdir()
+        started = start_container(args, name, work / "app", work / "logs")
+        script = f"python3 - {shlex.quote(json.dumps(hosts))} <<'NETWORK_PROBE'\n{NETWORK_PROBE.strip()}\nNETWORK_PROBE"
+        proc = docker_exec(args, name, PIPEFAIL_PREFIX + script, {}, timeout=600)
+    finally:
+        remove(args, started)
+        shutil.rmtree(work, ignore_errors=True)
+    lines = [l for l in proc.stdout.splitlines() if l.startswith("NETWORK ")]
+    if proc.returncode != 0 or not lines:
+        print(f"the probe failed ({proc.returncode}): {(proc.stdout + proc.stderr)[-500:]}")
+        return 1
+    result = json.loads(lines[-1][len("NETWORK ") :])
+    reached = {url.split("://", 1)[1].rstrip("/") for url in result["reached"]}
+    print(f"network: {network_label(args)}")
+    print(json.dumps(result, indent=1, sort_keys=True))
+    problems = []
+    if result["tests_dir_present"]:
+        problems.append("/tests exists in the agent's container")
+    if reached != set(args.allow_host):
+        problems.append(f"reached {sorted(reached)}, expected exactly {sorted(args.allow_host)}")
+    for problem in problems:
+        print(f"FAIL: {problem}")
+    print("network check " + ("FAILED" if problems else "passed"))
+    return 1 if problems else 0
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Answer a TavernBench set with Claude Code as an agent"
     )
-    ap.add_argument("--set", required=True, help="TavernBench set directory, e.g. data/eval")
-    ap.add_argument(
-        "--harbor-tasks", required=True, type=Path, help="generated Harbor task directory"
-    )
+    ap.add_argument("--set", help="TavernBench set directory, e.g. data/eval")
+    ap.add_argument("--harbor-tasks", type=Path, help="generated Harbor task directory")
     ap.add_argument(
         "--image", required=True, help="image built from harbor_parity/Dockerfile.agent"
     )
-    ap.add_argument("--model", required=True, help="model id, the one Harbor passes to the agent")
+    ap.add_argument("--model", help="model id, the one Harbor passes to the agent")
     ap.add_argument(
         "--cli-flags",
         default=DEFAULT_CLI_FLAGS,
         help="Claude Code flags, as Harbor builds them (default: disable_web_search=true)",
     )
-    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--out", type=Path)
+    ap.add_argument(
+        "--egress-image",
+        default="",
+        help="image built from Harbor's harbor-docker-egress-control-sidecar directory; "
+        "the agent may then reach only the --allow-host hosts",
+    )
+    ap.add_argument(
+        "--allow-host",
+        action="append",
+        default=None,
+        help="host the agent may reach (repeatable); default: the model API host Harbor "
+        "allows, that of ANTHROPIC_BASE_URL, else api.anthropic.com",
+    )
+    ap.add_argument(
+        "--no-network-limit",
+        action="store_true",
+        help="run without --egress-image, with the container's network unrestricted",
+    )
+    ap.add_argument(
+        "--check-network",
+        action="store_true",
+        help="only check the network sandbox: start one container and try each host",
+    )
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument(
         "--timeout", type=int, default=600, help="agent time limit in seconds (Harbor task: 600)"
@@ -290,8 +455,30 @@ def main():
     ap.add_argument("--docker", default="docker", help="container CLI to use")
     a = ap.parse_args()
 
+    if not a.egress_image and not a.no_network_limit:
+        ap.error(
+            "pass --egress-image (the agent may reach only its model API, as in Harbor; "
+            "see harbor_parity/README.md) or --no-network-limit"
+        )
+    if a.egress_image and a.no_network_limit:
+        ap.error("--egress-image and --no-network-limit exclude each other")
+    if a.allow_host is None:
+        try:
+            a.allow_host = allowed_hosts()
+        except ValueError as exc:
+            ap.error(str(exc))
+    a.allow_host = [h.strip().lower() for h in a.allow_host if h.strip()]
+    if a.check_network:
+        if not a.egress_image:
+            ap.error("--check-network needs --egress-image")
+        raise SystemExit(check_network(a))
+
+    missing = [f"--{n.replace('_', '-')}" for n in ("set", "harbor_tasks", "model", "out") if not getattr(a, n)]
+    if missing:
+        ap.error(f"the following arguments are required: {', '.join(missing)}")
     if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
         ap.error("set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN (and ANTHROPIC_BASE_URL) first")
+    print(f"network: {network_label(a)}", flush=True)
 
     with open(Path(a.set) / "prompts.jsonl", encoding="utf-8") as source:
         items = [json.loads(line) for line in source]

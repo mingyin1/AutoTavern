@@ -22,6 +22,7 @@ agent would measure the agent setting, not the harness.
 | Environment | the task image (`python:3.13-slim` plus a few packages) | the same image definition plus Claude Code (`Dockerfile.agent`) |
 | Agent | `claude-code` at a pinned version, `disable_web_search=true` | the same version; the same setup and launch scripts, each run with `docker exec ... bash -c` behind Harbor's pipefail prefix, with the same environment and CLI flags (`--cli-flags` takes the flags Harbor builds, e.g. with `reasoning_effort`) |
 | Limits | 600 s, 1 CPU, 2 GB | the same |
+| Network | while the agent runs, only the model API host: the tasks set `[agent] network_mode = "allowlist"` and Harbor adds the agent's inference host (that of `ANTHROPIC_BASE_URL`), enforced by Harbor's Docker egress-control sidecar | the same sidecar, built from Harbor's own files, with the same host (`--egress-image`; `--check-network` checks it) |
 | Answer | `/app/answer.json` | the same |
 | Failed runs | a timeout or a non-zero exit is graded on the answer left; a run that ended in a model-API error (rate limit, overload, lost connection, authentication) gets no valid reward and counts as 0 | the same: before scoring, each failed run is classified with Harbor's own classifier and those rows get an `error` field, which the scorer counts as 0 |
 | Scoring | `tests/score.py`, a port of `tavernbench.score` | `tavernbench.score`, unchanged |
@@ -30,6 +31,11 @@ Both sides leave out the scorer's per-call checks (token budget, cut-off calls);
 have no meaning for an agent run.
 
 ## Results
+
+> The results below were made before the network limit existed: the agents' containers had open
+> internet access, and some agents used it (one copied its task's label from this repository).
+> They are being redone with the agent limited to the model API on both sides; this section will
+> be updated with the new runs.
 
 Parity ran on the adapter's 30-task `parity` subset of the evaluation set, with Claude Code 2.1.330 and
 `deepseek-v4.1-flash` through the Harbor team's parity API, three runs per side. Accuracy (%), mean ± SEM:
@@ -61,11 +67,17 @@ Build the agent image and run one pass over the 30 parity tasks (in this reposit
 ```bash
 docker build -f harbor_parity/Dockerfile.agent --build-arg CLAUDE_CODE_VERSION=2.1.330 \
   -t tavernbench-agent:2.1.330 harbor_parity
+# Harbor's egress-control sidecar, from the build context Harbor 0.27.0 uses (uv tool install harbor==0.27.0)
+docker build -t tavernbench-egress:harbor-0.27.0 "$("$(uv tool dir)/harbor/bin/python" -c \
+  'from harbor.environments.docker import EGRESS_CONTROL_SIDECAR_CONTEXT_PATH as p; print(p)')"
 
 export ANTHROPIC_API_KEY=<parity API key> ANTHROPIC_BASE_URL=https://app.ppapi.ai
+python -m tavernbench.run_agent --check-network --image tavernbench-agent:2.1.330 \
+  --egress-image tavernbench-egress:harbor-0.27.0      # only app.ppapi.ai may answer
 python -m tavernbench.run_agent --set data/eval \
   --harbor-tasks /path/to/adapters/datasets/tavernbench \
-  --image tavernbench-agent:2.1.330 --model deepseek-v4.1-flash --jobs 4 --keep-logs \
+  --image tavernbench-agent:2.1.330 --egress-image tavernbench-egress:harbor-0.27.0 \
+  --model deepseek-v4.1-flash --jobs 4 --keep-logs \
   --ids "$(ls /path/to/adapters/datasets/tavernbench-parity | tr a-z A-Z | paste -sd,)" \
   --out answers/original_run1/answers.jsonl
 ```
